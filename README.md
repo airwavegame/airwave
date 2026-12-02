@@ -6,9 +6,9 @@ Airwave is an ATC sim-game that allows you to control aircraft with your voice. 
 
 ## Status
 
-Airwave is no longer under active development by me (thedevbird; `vandesm14` on GitHub). However, I've made this open-source to welcome contributions by the community. I'm happy to merge PRs and answer any questions. That said, I'm not in a position to make any code contributions myself.
+Airwave is no longer under active development by me (thedevbird; `vandesm14` on GitHub). However, I've made this open-source to welcome contributions by the community. I'm happy to merge PRs and answer any questions (@ me in an issue, in the [Discord server](https://arwv.cc/discord), or via email at [contact@airwavegame.com](mailto:contact@airwavegame.com)). That said, I'm not in a position to make any code contributions myself.
 
-Find out more info on the move to open-source and how we're moving forward here: https://blog.airwavegame.com/b/
+Find out more info on the move to open-source and how we're moving forward here: https://blog.airwavegame.com/airwave-is-open-source-where-we-go-from-here.
 
 ### History
 
