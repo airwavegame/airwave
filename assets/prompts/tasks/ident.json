@@ -1,0 +1,11 @@
+{
+  "prompt": [
+    "Ident commands are returned as a simple task with no additional value."
+  ],
+  "examples": [
+    {
+      "user": "ident",
+      "assistant": "i"
+    }
+  ]
+}

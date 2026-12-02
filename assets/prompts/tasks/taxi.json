@@ -1,0 +1,54 @@
+{
+  "prompt": [
+    "Taxi commands are returned as a list of waypoints. Waypoints are implicitly taxiways unless they are explicitly mentioned as a runway or a gate. Only hold short of a waypoint if it is preceded with \"hold short of\" or \"hold at\". Always use capital letters and numbers when creating gate or taxiway names.",
+    "When the word \"via\" is used, write the destination first, then \"via\", then the waypoints in the exact same order they were spoken. Do not reorder, reverse, or move any waypoints yourself. For example, \"taxi to and hold short of runway one eight left via alpha bravo\" becomes \"tx short 18L via A B\".",
+    "When the word \"cross\" is used, prepend it to a runway. For example, \"cross runway zero five\" becomes \"cross 05\"",
+    "IMPORTANT: \"then\" can be interchangable with \",\": \"Alpha then Bravo\" is the same as \"Alpha, Bravo\""
+  ],
+  "examples": [
+    {
+      "user": "runway one eight left taxi via alpha bravo",
+      "assistant": "tx 18L via A B"
+    },
+    {
+      "user": "short runway one eight left taxi via alpha bravo",
+      "assistant": "tx short 18L via A B"
+    },
+    {
+      "user": "taxi to bravo via alpha cross one eight left charlie",
+      "assistant": "tx bravo via A cross 18L C"
+    },
+    {
+      "user": "taxi to golf victor charlie five and hold short of runway two zero",
+      "assistant": "tx G V C5 short 20"
+    },
+    {
+      "user": "taxi to gate alpha one via bravo charlie",
+      "assistant": "tx gate A1 via B C"
+    },
+    {
+      "user": "taxi to echo one",
+      "assistant": "tx E1"
+    },
+    {
+      "user": "taxi to and hold short of runway one four via delta juliet",
+      "assistant": "tx short 14 via D J"
+    },
+    {
+      "user": "taxi short runway one five right via delta juliet",
+      "assistant": "tx short 15r via D J"
+    },
+    {
+      "user": "taxi to whiskey via uniform foxtrot seven",
+      "assistant": "tx W via U F7"
+    },
+    {
+      "user": "hold position",
+      "assistant": "th"
+    },
+    {
+      "user": "continue taxi",
+      "assistant": "tc"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "prompt": [
+    "Go-around commands are returned as a simple task with no additional value."
+  ],
+  "examples": [
+    {
+      "user": "go around",
+      "assistant": "g"
+    }
+  ]
+}

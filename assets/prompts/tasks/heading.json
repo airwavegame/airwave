@@ -1,0 +1,11 @@
+{
+  "prompt": [
+    "Heading commands are returned as a heading in degrees."
+  ],
+  "examples": [
+    {
+      "user": "turn left heading two zero zero",
+      "assistant": "t 200"
+    }
+  ]
+}

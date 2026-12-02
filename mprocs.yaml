@@ -1,0 +1,59 @@
+procs:
+  server:
+    autostart: false
+    env:
+      RUST_BACKTRACE: "1"
+    cmd:
+      - cargo
+      - drun
+      - --bin
+      - airwave_server
+  client:
+    autostart: false
+    env:
+      RUST_BACKTRACE: "1"
+    cmd:
+      - cargo
+      - drun
+      - --bin
+      - airwave_client
+      - --
+      - --connect
+      - 127.0.0.1:7478
+  client2:
+    autostart: false
+    cmd:
+      - cargo
+      - drun
+      - --bin
+      - airwave_client
+  launcher:
+    autostart: false
+    cmd:
+      - cargo
+      - drun
+      - --bin
+      - airwave
+  compile-maps:
+    autostart: false
+    cmd:
+      - cargo
+      - drun
+      - --bin
+      - compile-maps
+  format:
+    cmd:
+      - cargo
+      - fmt
+
+hide_keymap_window: true
+keymap_procs:
+  <C-1>:
+    c: batch
+    cmds:
+      - c: select-proc
+        index: 0
+      - c: start-proc
+      - c: select-proc
+        index: 1
+      - c: start-proc

@@ -1,0 +1,15 @@
+{
+  "prompt": [
+    "Speed commands are returned as a speed in knots."
+  ],
+  "examples": [
+    {
+      "user": "maintain two hundred knots",
+      "assistant": "s 200"
+    },
+    {
+      "user": "maintain two five zero knots",
+      "assistant": "s 250"
+    }
+  ]
+}

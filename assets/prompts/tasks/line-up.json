@@ -1,0 +1,11 @@
+{
+  "prompt": [
+    "Line up and wait commands are returned with the runway designation."
+  ],
+  "examples": [
+    {
+      "user": "line up and wait runway one eight left",
+      "assistant": "lu 18L"
+    }
+  ]
+}

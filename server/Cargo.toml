@@ -1,0 +1,26 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "airwave_server"
+path = "src/main.rs"
+
+[dependencies]
+engine = { path = "../engine" }
+shared = { path = "../shared" }
+
+bevy.workspace = true
+clap.workspace = true
+directories.workspace = true
+itertools.workspace = true
+postcard.workspace = true
+ron.workspace = true
+tokio.workspace = true
+
+dotenv = "0.15.0"
+socket2 = "0.6"
+union-find = "0.4.3"

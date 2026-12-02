@@ -1,0 +1,11 @@
+[book]
+title = "Airwave"
+description = "Airwave is an ATC sim-game that allows you to control aircraft with your voice. It maintains the real-time strategy aspect of ATC, whilst making it more approachable for less seasoned players. Built to support multiplayer from the ground up."
+authors = ["Shane"]
+language = "en"
+
+[output.html]
+default-theme = "Rust"
+preferred-dark-theme = "Ayu"
+git-repository-url = "https://arwv.cc/github"
+edit-url-template = "https://arwv.cc/github/edit/main/docs/{path}"

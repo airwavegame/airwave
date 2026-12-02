@@ -1,0 +1,15 @@
+[alias]
+dbuild = "build --features bevy/debug,bevy/dynamic_linking"
+dtest = "test --features bevy/debug,bevy/dynamic_linking"
+drun = "run --features bevy/debug,bevy/dynamic_linking"
+
+[env]
+# This somehow gets Bevy to use the root project dir + `/assets` as the assets path. No idea, but it works.
+BEVY_ASSET_ROOT = ""
+
+# Link with mold instead of GNU ld. Bevy's link step is the slowest part of an
+# incremental build; mold cuts it by roughly an order of magnitude. Requires
+# `mold` and `clang` on PATH (pacman: mold clang).
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

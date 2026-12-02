@@ -1,0 +1,13 @@
+{
+  "prompt": ["Takeoff commands are returned with the runway designation."],
+  "examples": [
+    {
+      "user": "cleared for takeoff runway one eight left",
+      "assistant": "to 18L"
+    },
+    {
+      "user": "runway zero four cleared for takeoff",
+      "assistant": "to 04"
+    }
+  ]
+}

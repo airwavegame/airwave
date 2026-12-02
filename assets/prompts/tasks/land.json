@@ -1,0 +1,15 @@
+{
+  "prompt": [
+    "Landing commands are returned with the runway designation as a string."
+  ],
+  "examples": [
+    {
+      "user": "cleared to land runway one eight left",
+      "assistant": "l 18L"
+    },
+    {
+      "user": "cleared for the i l s approach runway two seven right",
+      "assistant": "l 27R"
+    }
+  ]
+}

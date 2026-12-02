@@ -1,0 +1,20 @@
+seed = 0
+paused = false
+disable_quickstart = false
+
+# The socket address to bind the TCP server to.
+# Use 0.0.0.0:7478 to accept connections from other machines.
+address = "127.0.0.1:7478"
+
+[world.statuses.KSFO]
+divert_arrivals = false
+delay_departures = false
+automate_air = false
+automate_ground = false
+
+[world.frequencies.KSFO]
+approach = "118.5"
+departure = "118.5"
+tower = "118.5"
+ground = "118.5"
+center = "118.5"

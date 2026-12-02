@@ -1,0 +1,31 @@
+# Rust
+target/
+
+# Generated Assets
+/THIRD_PARTY_LICENSES
+/assets/vosk/
+/client/lib/
+/assets/*.airport.json
+/assets/*.dot
+
+# Environment
+.env
+recordings/
+/config.toml
+/temp
+/dist
+/.zed
+
+# Generic
+.DS_Store
+
+# Logs
+mprocs.log
+/logs
+
+# AI
+CLAUDE.md
+AGENTS.md
+.claude/
+.graphifyignore
+graphify-out

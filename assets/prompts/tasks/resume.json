@@ -1,0 +1,11 @@
+{
+  "prompt": [
+    "Resume own navigation commands are returned as a simple task with no additional value."
+  ],
+  "examples": [
+    {
+      "user": "resume own navigation",
+      "assistant": "r"
+    }
+  ]
+}

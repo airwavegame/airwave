@@ -1,0 +1,50 @@
+[package]
+name = "client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "airwave_client"
+path = "src/main.rs"
+
+[dependencies]
+engine = { path = "../engine" }
+shared = { path = "../shared" }
+
+bevy = { workspace = true, features = ["2d", "bevy_settings"] }
+chrono.workspace = true
+clap.workspace = true
+itertools.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strum.workspace = true
+tokio.workspace = true
+
+bevy_egui = { version = "0.41.0", default-features = false, features = [
+  "render",
+  "manage_clipboard",
+  "default_fonts",
+  "open_url",
+  "picking",
+] }
+bevy_pancam = "0.21.0"
+cpal = "0.17" # To match bevy_audio.
+dotenv = "0.15.0"
+regex = "1.11"
+rig-core = "0.33.0"
+thiserror = "2"
+vosk = "0.3.1"
+tts = "0.26.3"
+
+# Declared so that `arboard` that bevy_egui uses works correctly.
+# Brokwn without it on Wayland.
+[dependencies.arboard]
+version = "3.6"
+features = ["wayland-data-control"]
+
+[dependencies.egui_commonmark]
+version = "0.24"
+features = ["macros"]

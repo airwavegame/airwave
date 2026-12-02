@@ -1,0 +1,15 @@
+{
+  "prompt": [
+    "Altitude commands are returned as an altitude in flight level."
+  ],
+  "examples": [
+    {
+      "user": "climb and maintain two thousand feet",
+      "assistant": "a 020"
+    },
+    {
+      "user": "maintain flight level one three zero",
+      "assistant": "a 130"
+    }
+  ]
+}

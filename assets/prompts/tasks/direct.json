@@ -1,0 +1,19 @@
+{
+  "prompt": [
+    "Direct commands are returned as a waypoint string."
+  ],
+  "examples": [
+    {
+      "user": "direct to sierra alpha yankee",
+      "assistant": "d SAY"
+    },
+    {
+      "user": "direct to one seven five",
+      "assistant": "d 175"
+    },
+    {
+      "user": "direct to alpha seven",
+      "assistant": "d A7"
+    }
+  ]
+}

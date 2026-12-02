@@ -1,0 +1,23 @@
+{
+  "prompt": [
+    "Frequency commands are returned as a numeric value in MHz. Always use the frequency value if given, otherwise, default to the named frequency (e.g. \"approach\")."
+  ],
+  "examples": [
+    {
+      "user": "contact one one eight decimal seven",
+      "assistant": "f center"
+    },
+    {
+      "user": "contact approach on one two three point four",
+      "assistant": "f 123.4"
+    },
+    {
+      "user": "contact approach",
+      "assistant": "f approach"
+    },
+    {
+      "user": "contact center",
+      "assistant": "f center"
+    }
+  ]
+}

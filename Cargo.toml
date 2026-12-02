@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = ["client", "engine", "launcher", "server", "shared"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+bevy_common_assets = "0.17.0"
+chrono = "0.4"
+directories = "6"
+itertools = "0.14.0"
+petgraph = { version = "0.8.1", features = ["serde-1"] }
+postcard = { version = "1", features = ["use-std"] }
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+strum = { version = "0.28.0", features = ["derive"] }
+tokio = { version = "1.50.0", features = [
+  "sync",
+  "rt",
+  "rt-multi-thread",
+  "net",
+  "io-util",
+  "macros",
+] }
+toml = "1.0.3"
+
+[workspace.dependencies.clap]
+version = "4"
+default-features = false
+features = ["std", "help", "usage", "error-context", "suggestions", "derive"]
+
+[workspace.dependencies.bevy]
+version = "0.19.0"
+default-features = false
+features = [
+  "std",
+  "multi_threaded",
+  "bevy_asset",
+  "bevy_state",
+  "bevy_log",
+  "serialize",
+]
+
+[profile.dev]
+opt-level = 1
+# Full debuginfo on a Bevy dep tree costs minutes of codegen and link time.
+# Line tables are enough for backtraces; use `debug = true` when stepping in a debugger.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
