@@ -126,6 +126,8 @@ Instructs the aircraft to taxi to a runway via a list of taxiways.
 
 Aircraft will always hold short of any runway in a taxi command. To have an aircraft cross a runway (or taxi onto it), put `cross` before the runway, e.g. `taxi to bravo via alpha cross one two left charlie` = `tx b via a cross 12L c`.
 
+Aircraft also automatically hold short of intermediate runway crossings unless the crossing is already authorized. Use `continue taxi` (`c`) to proceed from a hold.
+
 **Examples:**
 
 - `taxi to and hold short of runway one two left via alpha then bravo then charlie`
