@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use bevy::prelude::*;
 
 use crate::{
@@ -5,7 +7,7 @@ use crate::{
   SimSet, TAKEOFF_TO_FLYING_HEIGHT_FEET, TICK_RATE_HZ,
   geometry::{
     angle_between_points, calculate_ils_altitude, closest_point_on_line,
-    delta_angle, inverse_degrees, move_point,
+    delta_angle, find_line_intersection, inverse_degrees, move_point,
   },
   plugins::{
     AIRSPACE_RADIUS,
@@ -21,6 +23,7 @@ use crate::{
     },
     world::{
       Airport, AirportStatus, Airspace, Frequencies, Frequency, Gate, Runway,
+      RunwayStatus,
     },
   },
 };
@@ -233,6 +236,548 @@ fn set_frequency(
   }
 }
 
+// --- Runway crossing hold-short insertion for taxi routes ---
+//
+// A* taxi routes cross runway centerlines as graph edges; those crossings
+// never become waypoints, so an aircraft can taxi across a runway without
+// ever being asked to hold short. The functions below insert synthetic
+// `HoldShort` waypoints at such crossings - but only where no commanded
+// waypoint governs the crossing (an explicit `hold short` or `cross`
+// clearance at the same physical runway occurrence).
+
+/// General coincidence tolerance (in inches): an intersection within this
+/// distance of a route vertex counts as being at that vertex. Comfortably
+/// above the observed coordinate noise floor of baked map data (<=1.5 in).
+const CROSSING_EPS_INCHES: i64 = 36;
+
+/// Side-classification snap band (inches): points within this perpendicular
+/// distance of the centerline classify as on-line. Above the coordinate
+/// noise floor (observed artifacts <=1.5 in; 2 in ~ 1.33x). Accepted
+/// limitation: genuine crossings with vertex penetration <= this band are
+/// treated as touches and not held.
+const CROSSING_SNAP_EPS_INCHES: i64 = 2;
+
+/// One physical runway centerline. A forward runway and its reciprocal are
+/// baked as two entries sharing the same endpoints, but they describe the
+/// same strip of pavement, so they are grouped into a single entry.
+struct PhysicalRunway {
+  /// All baked names referring to this centerline (e.g. `["28L", "10R"]`).
+  names: Vec<String>,
+  /// Display name for synthetic waypoints: lexicographically smallest
+  /// active-status name, falling back to the lexicographically smallest
+  /// name when none is active.
+  display: String,
+  start: IVec2,
+  end: IVec2,
+}
+
+impl PhysicalRunway {
+  /// True if `name` refers to this physical runway (reciprocal-aware).
+  fn contains_name(&self, name: &str) -> bool {
+    self.names.iter().any(|n| n == name)
+  }
+}
+
+/// Orders two endpoints lexicographically to form the unordered key used
+/// by `group_physical_runways`.
+fn canonical_endpoints(a: IVec2, b: IVec2) -> (IVec2, IVec2) {
+  if (a.x, a.y) <= (b.x, b.y) {
+    (a, b)
+  } else {
+    (b, a)
+  }
+}
+
+/// Group baked runways `(name, start, end, active)` into physical
+/// centerlines by identical unordered endpoint key.
+#[allow(clippy::type_complexity)]
+fn group_physical_runways(
+  runways: &[(String, IVec2, IVec2, bool)],
+) -> Vec<PhysicalRunway> {
+  let mut groups: Vec<(IVec2, IVec2, Vec<(String, bool)>)> = Vec::new();
+  for (name, start, end, active) in runways {
+    let (a, b) = canonical_endpoints(*start, *end);
+    if let Some((_, _, members)) =
+      groups.iter_mut().find(|(ga, gb, _)| *ga == a && *gb == b)
+    {
+      members.push((name.clone(), *active));
+    } else {
+      groups.push((a, b, vec![(name.clone(), *active)]));
+    }
+  }
+  groups
+    .into_iter()
+    .map(|(start, end, members)| {
+      let names: Vec<String> = members.iter().map(|(n, _)| n.clone()).collect();
+      let display = members
+        .iter()
+        .filter(|(_, active)| *active)
+        .map(|(n, _)| n.as_str())
+        .min()
+        .or_else(|| names.iter().map(|s| s.as_str()).min())
+        .unwrap_or_default()
+        .to_string();
+      PhysicalRunway {
+        names,
+        display,
+        start,
+        end,
+      }
+    })
+    .collect()
+}
+
+/// Squared distance between two points, widened to i64: coordinate
+/// differences reach ~2.8e5 in on real maps, so products overflow i32.
+fn dist_sq_i64(a: IVec2, b: IVec2) -> i64 {
+  let dx = (a.x as i64) - (b.x as i64);
+  let dy = (a.y as i64) - (b.y as i64);
+  dx * dx + dy * dy
+}
+
+fn within_epsilon(a: IVec2, b: IVec2, eps: i64) -> bool {
+  dist_sq_i64(a, b) <= eps * eps
+}
+
+/// True if `point` is on the runway centerline within `eps` perpendicular
+/// inches and within the runway's finite extent.
+fn on_runway(point: IVec2, runway: &PhysicalRunway, eps: i64) -> bool {
+  let dir = (
+    (runway.end.x as i64) - (runway.start.x as i64),
+    (runway.end.y as i64) - (runway.start.y as i64),
+  );
+  let rel = (
+    (point.x as i64) - (runway.start.x as i64),
+    (point.y as i64) - (runway.start.y as i64),
+  );
+  let len_sq = dir.0 * dir.0 + dir.1 * dir.1;
+  if len_sq == 0 {
+    return false;
+  }
+  // Finite extent: projection parameter within [0, 1].
+  let dot = rel.0 * dir.0 + rel.1 * dir.1;
+  if dot < 0 || dot > len_sq {
+    return false;
+  }
+  // Perpendicular distance |cross| / |dir| <= eps, comparing without squaring
+  // the (large) cross product. Widen before multiplying.
+  let cross =
+    ((dir.0 as f64) * (rel.1 as f64)) - ((dir.1 as f64) * (rel.0 as f64));
+  cross.abs() / (len_sq as f64).sqrt() <= (eps as f64)
+}
+
+/// Which side of the directed centerline (`start` -> `end`) a point is on:
+/// `-1`, `1`, or `0` when within `CROSSING_SNAP_EPS_INCHES` of the line
+/// (or when the runway is degenerate).
+fn signed_side(point: IVec2, runway: &PhysicalRunway) -> i32 {
+  let dir = (
+    (runway.end.x as i64) - (runway.start.x as i64),
+    (runway.end.y as i64) - (runway.start.y as i64),
+  );
+  let rel = (
+    (point.x as i64) - (runway.start.x as i64),
+    (point.y as i64) - (runway.start.y as i64),
+  );
+  // Widen before multiplying: products reach ~7.6e10 and overflow i32.
+  let cross = dir.0 * rel.1 - dir.1 * rel.0;
+  let len_sq = dir.0 * dir.0 + dir.1 * dir.1;
+  if len_sq == 0 {
+    return 0;
+  }
+  let perp = (cross as f64).abs() / (len_sq as f64).sqrt();
+  if perp <= (CROSSING_SNAP_EPS_INCHES as f64) {
+    0
+  } else if cross > 0 {
+    1
+  } else {
+    -1
+  }
+}
+
+/// Side verdict at a route vertex with a deferred intersection nearby.
+/// `s_prev`/`s_vert`/`s_next` are the snapped runway-referenced sides of
+/// the vertex and its two adjacent vertices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SideVerdict {
+  Hold,
+  Skip,
+}
+
+fn vertex_side_verdict(
+  s_prev: i32,
+  s_vert: i32,
+  s_next: Option<i32>,
+) -> SideVerdict {
+  let Some(s_next) = s_next else {
+    // Final vertex: conservative hold when the previous vertex is off the
+    // centerline; a collinear arrival yields no hold.
+    return if s_prev != 0 {
+      SideVerdict::Hold
+    } else {
+      SideVerdict::Skip
+    };
+  };
+  match (s_prev, s_vert, s_next) {
+    // Collinear passage: both endpoints on the centerline.
+    (0, _, 0) => SideVerdict::Skip,
+    // Zigzag: endpoints one side, the vertex the other - crossed twice.
+    (a, v, b) if a != 0 && a == b && v == -a => SideVerdict::Hold,
+    // Touch: endpoints one side, the vertex on-line or the same side.
+    (a, _, b) if a != 0 && a == b => SideVerdict::Skip,
+    // Pass-through: endpoints on opposite sides.
+    (a, _, b) if a != 0 && b != 0 => SideVerdict::Hold,
+    // Exactly one endpoint on the centerline: conservative entry/exit.
+    _ => SideVerdict::Hold,
+  }
+}
+
+/// True if a commanded waypoint occurrence authorizes crossing this runway
+/// here: a commanded `Runway` waypoint of the same physical runway (any
+/// reciprocal name) with `HoldShort` (the existing hold governs) or `GoTo`
+/// (`cross` authorization). Generated waypoints and commanded taxiways
+/// never authorize.
+fn commanded_authorizes(
+  provenance: Option<&ParsedNode>,
+  runway: &PhysicalRunway,
+) -> bool {
+  matches!(
+    provenance,
+    Some(cmd)
+      if cmd.kind == NodeKind::Runway
+        && runway.contains_name(&cmd.name)
+        && matches!(
+          cmd.behavior,
+          NodeBehavior::HoldShort | NodeBehavior::GoTo
+        )
+  )
+}
+
+/// Dedup key for synthetic holds: candidates merge only within the same
+/// locus. Distinct loci never merge, even at identical coordinates - two
+/// visits to the same spot are two genuine crossings, so two holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Locus {
+  /// Near the route start (the aircraft position).
+  Start,
+  /// At route vertex `j` (waypoint `j - 1` in visit order), on the segment
+  /// leading INTO the vertex: traversed before the vertex.
+  VertexIncoming(usize),
+  /// At route vertex `j`, on the segment leaving the vertex: traversed
+  /// after it. Incoming and outgoing candidates at the same vertex are
+  /// distinct loci - two genuine crossings, two holds.
+  VertexOutgoing(usize),
+  /// Strictly inside segment `i` (between vertices `i` and `i + 1`).
+  Interior(usize),
+}
+
+struct CrossingCandidate {
+  locus: Locus,
+  pos: IVec2,
+  /// Index into the physical-runway list.
+  runway: usize,
+}
+
+/// A synthetic hold to insert, and the visit-order waypoint index it is
+/// inserted before.
+struct SyntheticHold {
+  before: usize,
+  waypoint: GroundWaypoint,
+}
+
+fn push_candidate(
+  candidates: &mut Vec<CrossingCandidate>,
+  locus: Locus,
+  pos: IVec2,
+  runway: usize,
+) {
+  if !candidates
+    .iter()
+    .any(|c| c.locus == locus && c.runway == runway)
+  {
+    candidates.push(CrossingCandidate { locus, pos, runway });
+  }
+}
+
+/// Insert synthetic hold-short waypoints into a taxi route's effective
+/// travel polyline (`start` + waypoints in visit order) at classified
+/// runway crossings no commanded waypoint governs. Points within the
+/// snap band of a centerline classify as on-line: a genuine crossing
+/// whose vertex penetration stays inside the band is treated as a touch
+/// and not held.
+///
+/// Each segment intersection is classified exactly once: strictly interior
+/// crossings are candidates; near-vertex intersections defer to the
+/// evidence-gated vertex pass (proximity to a runway alone never generates
+/// a hold - this is what keeps shallow-angle interior crossings from being
+/// counted twice); the route start never defers - an intersection within
+/// EPS of it is a Start-locus candidate.
+///
+/// Classification is purely geometric: an aircraft leaving the runway
+/// after landing takes conservative holds at exit crossings until
+/// released with continue taxi. An occupancy-aware exemption (provenance-
+/// based, replacing centerline-proximity inference) is a dependent
+/// follow-up.
+fn crossing_holds(
+  start: IVec2,
+  waypoints: &[GroundWaypoint],
+  provenance: &[Option<ParsedNode>],
+  physical: &[PhysicalRunway],
+) -> Vec<SyntheticHold> {
+  // Index conventions: `points` is the travel polyline
+  // [start, waypoints[0].pos, ..., waypoints[m-1].pos] in visit
+  // order; points[j] == waypoints[j - 1].pos for j >= 1, and
+  // segment i runs from points[i] to points[i + 1]. `provenance`
+  // is parallel to `waypoints`: provenance[k] is the commanded
+  // occurrence behind waypoints[k] (None for generated hops);
+  // the start (points[0]) has no entry. Locus vertex indices
+  // are points indices; SyntheticHold::before is a waypoints
+  // index, so insertion preserves travel order.
+  let mut points: Vec<IVec2> = Vec::with_capacity(waypoints.len() + 1);
+  points.push(start);
+  points.extend(waypoints.iter().map(|wp| wp.pos));
+
+  // Deferred near-vertex intersections per (vertex, runway): the evidence
+  // that allows the vertex pass to emit - (position, incoming), where
+  // incoming marks a crossing on the segment leading INTO the vertex.
+  // First intersection wins: when multiple intersections fall within EPS
+  // of the same vertex, the first fills the slot and later ones are
+  // ignored. Vertex 0 (the start) never defers.
+  let mut deferred: Vec<Vec<Option<(IVec2, bool)>>> = (0..=waypoints.len())
+    .map(|_| (0..physical.len()).map(|_| None).collect())
+    .collect();
+
+  let mut candidates: Vec<CrossingCandidate> = Vec::new();
+
+  // Per-segment pass: geometric truth for each segment x runway pair.
+  for (i, pair) in points.windows(2).enumerate() {
+    let seg = (pair[0], pair[1]);
+    for (r, runway) in physical.iter().enumerate() {
+      let Some(c) = find_line_intersection(seg, (runway.start, runway.end))
+      else {
+        continue;
+      };
+
+      let near_start = within_epsilon(c, seg.0, CROSSING_EPS_INCHES);
+      let near_end = within_epsilon(c, seg.1, CROSSING_EPS_INCHES);
+
+      if near_start {
+        // Overlapping endpoint proximity: the intersection lies within EPS
+        // of both vertices - one physical crossing. A commanded occurrence
+        // at either endpoint governs it.
+        let governed = near_end
+          && (commanded_authorizes(
+            provenance.get(i).and_then(|p| p.as_ref()),
+            runway,
+          ) || (i > 0
+            && commanded_authorizes(
+              provenance.get(i - 1).and_then(|p| p.as_ref()),
+              runway,
+            )));
+        if !governed {
+          if i == 0 {
+            // Genuine crossing immediately ahead of the start: a
+            // Start-locus candidate. The start never defers.
+            push_candidate(&mut candidates, Locus::Start, c, r);
+          } else if on_runway(seg.0, runway, CROSSING_EPS_INCHES) {
+            // Defer: the vertex pass decides with side-sign evidence.
+            if deferred[i][r].is_none() {
+              deferred[i][r] = Some((c, false));
+            }
+          } else {
+            // Vertex off the centerline (only possible just past the
+            // finite extent): conservative hold, outgoing.
+            push_candidate(&mut candidates, Locus::VertexOutgoing(i), c, r);
+          }
+        }
+      } else if near_end {
+        if on_runway(seg.1, runway, CROSSING_EPS_INCHES) {
+          if deferred[i + 1][r].is_none() {
+            deferred[i + 1][r] = Some((c, true));
+          }
+        } else if !commanded_authorizes(
+          provenance.get(i).and_then(|p| p.as_ref()),
+          runway,
+        ) {
+          // Vertex off the centerline near its end: conservative hold,
+          // incoming, unless a commanded same-runway occurrence governs
+          // it.
+          push_candidate(&mut candidates, Locus::VertexIncoming(i + 1), c, r);
+        }
+      } else {
+        push_candidate(&mut candidates, Locus::Interior(i), c, r);
+      }
+    }
+  }
+
+  // Evidence-gated vertex pass: a vertex emits only when an adjacent
+  // segment's actual intersection lies within EPS of it.
+  for j in 1..=waypoints.len() {
+    for (r, runway) in physical.iter().enumerate() {
+      let Some((c, incoming)) = deferred[j][r] else {
+        continue;
+      };
+      // Occurrence rule: a commanded same-runway HoldShort/GoTo governs
+      // its own crossing.
+      if commanded_authorizes(
+        provenance.get(j - 1).and_then(|p| p.as_ref()),
+        runway,
+      ) {
+        continue;
+      }
+      let s_prev = signed_side(points[j - 1], runway);
+      let s_vert = signed_side(points[j], runway);
+      let s_next = if j < points.len() - 1 {
+        Some(signed_side(points[j + 1], runway))
+      } else {
+        None
+      };
+      if vertex_side_verdict(s_prev, s_vert, s_next) == SideVerdict::Hold {
+        let locus = if incoming {
+          Locus::VertexIncoming(j)
+        } else {
+          Locus::VertexOutgoing(j)
+        };
+        push_candidate(&mut candidates, locus, c, r);
+      }
+    }
+  }
+
+  // Emit before the governed waypoint, in travel order: the start hold
+  // first, then the interior holds of the segment leading into the
+  // waypoint (ordered along that segment), then the holds at the waypoint
+  // itself. Distinct runways at the same locus are all emitted.
+  let mut holds: Vec<SyntheticHold> = Vec::new();
+  for k in 1..=waypoints.len() {
+    let mut group: Vec<&CrossingCandidate> = Vec::new();
+    if k == 1 {
+      let mut start: Vec<&CrossingCandidate> = candidates
+        .iter()
+        .filter(|c| c.locus == Locus::Start)
+        .collect();
+      start.sort_by_key(|c| dist_sq_i64(c.pos, points[0]));
+      group.extend(start);
+    }
+    let mut interior: Vec<&CrossingCandidate> = candidates
+      .iter()
+      .filter(|c| c.locus == Locus::Interior(k - 1))
+      .collect();
+    interior.sort_by_key(|c| dist_sq_i64(c.pos, points[k - 1]));
+    group.extend(interior);
+    let mut vertex: Vec<&CrossingCandidate> = candidates
+      .iter()
+      .filter(|c| {
+        matches!(
+          c.locus,
+          Locus::VertexIncoming(j) | Locus::VertexOutgoing(j) if j == k
+        )
+      })
+      .collect();
+    // Travel order at the vertex: incoming crossings precede outgoing
+    // ones; within the incoming group the segment is traversed TOWARD the
+    // vertex, so farther-from-vertex crossings come first; within the
+    // outgoing group, nearer-first.
+    let v = points[k];
+    vertex.sort_by(|a, b| {
+      let a_in = matches!(a.locus, Locus::VertexIncoming(_));
+      let b_in = matches!(b.locus, Locus::VertexIncoming(_));
+      match (a_in, b_in) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (true, true) => dist_sq_i64(b.pos, v).cmp(&dist_sq_i64(a.pos, v)),
+        (false, false) => dist_sq_i64(a.pos, v).cmp(&dist_sq_i64(b.pos, v)),
+      }
+    });
+    group.extend(vertex);
+    for c in group {
+      holds.push(SyntheticHold {
+        before: k - 1,
+        waypoint: hold_waypoint(c, physical),
+      });
+    }
+  }
+
+  holds
+}
+
+fn hold_waypoint(
+  candidate: &CrossingCandidate,
+  physical: &[PhysicalRunway],
+) -> GroundWaypoint {
+  GroundWaypoint::new(
+    physical[candidate.runway].display.clone(),
+    NodeKind::Runway,
+    candidate.pos,
+    NodeBehavior::HoldShort,
+  )
+}
+
+/// Expand parsed taxi waypoints into ground waypoints in visit order: the
+/// A* pair loop, the leading drop, per-occurrence provenance tracking, and
+/// synthetic hold-short insertion at unauthorized runway crossings.
+///
+/// `Err` carries the pair that could not be routed, so the handler can
+/// produce its existing Invalid reply verbatim.
+fn expand_taxi_waypoints<'a>(
+  pathfinder: &Pathfinder,
+  start: IVec2,
+  waypoint_strings: &'a [ParsedNode],
+  physical_runways: &[PhysicalRunway],
+) -> Result<Vec<GroundWaypoint>, (&'a ParsedNode, &'a ParsedNode)> {
+  let mut new_waypoints: Vec<GroundWaypoint> =
+    Vec::with_capacity(waypoint_strings.len());
+  // Per-waypoint provenance, parallel to `new_waypoints`: `Some` for each
+  // pair's last hop (the commanded node receiving `b.behavior`), `None`
+  // for generated hops. Suppression is per occurrence, never global.
+  let mut provenance: Vec<Option<ParsedNode>> = Vec::new();
+
+  for pair in waypoint_strings.windows(2) {
+    let a = pair.first().unwrap();
+    let b = pair.last().unwrap();
+
+    if let Some(path) = pathfinder.find_astar_path(start, a, b) {
+      let hops = path.len();
+      let last = hops.saturating_sub(1);
+      new_waypoints.extend(path.into_iter().enumerate().map(
+        |(i, (pos, name, kind))| {
+          // If the last, use the given behavior,
+          // otherwise (for generated waypoints) use GoTo.
+          let behavior = if i == last {
+            b.behavior
+          } else {
+            NodeBehavior::GoTo
+          };
+          GroundWaypoint::new(name, kind, pos, behavior)
+        },
+      ));
+      provenance.resize(new_waypoints.len(), None);
+      if hops > 0 {
+        let last_idx = new_waypoints.len() - 1;
+        provenance[last_idx] = Some(b.clone());
+      }
+    } else {
+      return Err((a, b));
+    }
+  }
+
+  // TODO: Do we need this?
+  // Drop a leading waypoint if the aircraft is already there.
+  if new_waypoints.first().is_some_and(|wp| wp.pos == start) {
+    new_waypoints.remove(0);
+    provenance.remove(0);
+  }
+
+  // Insert synthetic hold-short waypoints at unauthorized crossings.
+  let holds =
+    crossing_holds(start, &new_waypoints, &provenance, physical_runways);
+  // Insert from last to first so earlier indices stay valid; reversing
+  // also restores travel order within each insertion point.
+  for hold in holds.iter().rev() {
+    new_waypoints.insert(hold.before, hold.waypoint.clone());
+  }
+
+  Ok(new_waypoints)
+}
+
 #[allow(clippy::type_complexity)]
 fn handle_tasks(
   mut tasks: MessageReader<AircraftTasks>,
@@ -250,7 +795,7 @@ fn handle_tasks(
     ),
     With<Aircraft>,
   >,
-  runways: Query<(Entity, &ChildOf, &Name, &Runway)>,
+  runways: Query<(Entity, &ChildOf, &Name, &Runway, &RunwayStatus)>,
   airports: Query<(Entity, &Name, &Airport, &Pathfinder, &Frequencies)>,
   mut next_commands: Local<Vec<AircraftTasks>>,
 ) {
@@ -389,8 +934,8 @@ fn handle_tasks(
               }
 
               if let Some(closest) = spatial_cache.closest_airport
-                && let Some((runway_entity, _, _, _)) =
-                  runways.iter().find(|(_, parent, id, _)| {
+                && let Some((runway_entity, _, _, _, _)) =
+                  runways.iter().find(|(_, parent, id, _, _)| {
                     parent.0 == closest && id.as_str() == *runway_string
                   })
               {
@@ -490,9 +1035,10 @@ fn handle_tasks(
                 waypoints,
                 anti_collision,
               } = &mut *mode
-                && let Some((_, _, _, pathfinder, _)) = spatial_cache
-                  .closest_airport
-                  .and_then(|entity| airports.get(entity).ok())
+                && let Some((airport_entity, _, _, pathfinder, _)) =
+                  spatial_cache
+                    .closest_airport
+                    .and_then(|entity| airports.get(entity).ok())
               {
                 let mut waypoint_strings = vec![ParsedNode::new(
                   current.name.clone(),
@@ -501,44 +1047,36 @@ fn handle_tasks(
                 )];
                 waypoint_strings.extend_from_slice(wps);
 
-                let mut new_waypoints: Vec<GroundWaypoint> =
-                  Vec::with_capacity(waypoint_strings.len());
-                for pair in waypoint_strings.windows(2) {
-                  let a = pair.first().unwrap();
-                  let b = pair.last().unwrap();
+                // Group the airport's baked runways into physical
+                // centerlines (reciprocal-aware) for crossing detection.
+                let airport_runways: Vec<(String, IVec2, IVec2, bool)> =
+                  runways
+                    .iter()
+                    .filter(|(_, parent, _, _, _)| parent.0 == airport_entity)
+                    .map(|(_, _, name, runway, status)| {
+                      (
+                        name.to_string(),
+                        runway.start,
+                        runway.end(),
+                        status.active(),
+                      )
+                    })
+                    .collect();
+                let physical = group_physical_runways(&airport_runways);
 
-                  if let Some(path) = pathfinder.find_astar_path(
-                    IVec2::new(body.pos.x, body.pos.y),
-                    a,
-                    b,
-                  ) {
-                    let last = path.len().saturating_sub(1);
-                    new_waypoints.extend(path.into_iter().enumerate().map(
-                      |(i, (pos, name, kind))| {
-                        // If the last, use the given behavior,
-                        // otherwise (for generated waypoints) use GoTo.
-                        let behavior = if i == last {
-                          b.behavior
-                        } else {
-                          NodeBehavior::GoTo
-                        };
-                        GroundWaypoint::new(name, kind, pos, behavior)
-                      },
-                    ));
-                  } else {
+                let mut new_waypoints = match expand_taxi_waypoints(
+                  pathfinder,
+                  IVec2::new(body.pos.x, body.pos.y),
+                  &waypoint_strings,
+                  &physical,
+                ) {
+                  Ok(wps) => wps,
+                  Err((a, b)) => {
                     return AircraftReplyKind::Invalid(
                       format!("no path from {a:?} to {b:?}").to_string(),
                     );
                   }
-                }
-
-                // TODO: Do we need this?
-                // Drop a leading waypoint if the aircraft is already there.
-                if new_waypoints.first().is_some_and(|wp| {
-                  wp.pos == IVec2::new(body.pos.x, body.pos.y)
-                }) {
-                  new_waypoints.remove(0);
-                }
+                };
 
                 new_waypoints.reverse();
 
@@ -986,4 +1524,874 @@ fn update_touchdown(
   }
 
   false
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::plugins::pathfinder::LineObject;
+
+  /// Horizontal test runway from (0, 0) to (2000, 0).
+  fn test_runway() -> PhysicalRunway {
+    mk_runway("T", IVec2::ZERO, IVec2::new(2000, 0))
+  }
+
+  /// A single-name test runway from `start` to `end`.
+  fn mk_runway(name: &str, start: IVec2, end: IVec2) -> PhysicalRunway {
+    PhysicalRunway {
+      names: vec![name.to_string()],
+      display: name.to_string(),
+      start,
+      end,
+    }
+  }
+
+  fn gen_wp(name: &str, pos: IVec2) -> GroundWaypoint {
+    GroundWaypoint::new(
+      name.to_string(),
+      NodeKind::Taxiway(None),
+      pos,
+      NodeBehavior::GoTo,
+    )
+  }
+
+  /// A commanded runway destination waypoint (HoldShort or GoTo).
+  fn cmd_wp(name: &str, pos: IVec2, behavior: NodeBehavior) -> GroundWaypoint {
+    GroundWaypoint::new(name.to_string(), NodeKind::Runway, pos, behavior)
+  }
+
+  /// A commanded waypoint occurrence as the parser produces it.
+  fn cmd_node(
+    name: &str,
+    kind: NodeKind,
+    behavior: NodeBehavior,
+  ) -> ParsedNode {
+    ParsedNode::new(name.to_string(), kind, behavior)
+  }
+
+  fn gen_provenance(n: usize) -> Vec<Option<ParsedNode>> {
+    (0..n).map(|_| None).collect()
+  }
+
+  fn hold_positions(holds: &[SyntheticHold]) -> Vec<IVec2> {
+    holds.iter().map(|h| h.waypoint.pos).collect()
+  }
+
+  fn assert_hold(hold: &SyntheticHold, name: &str, pos: IVec2) {
+    assert_eq!(hold.waypoint.name, name);
+    assert_eq!(hold.waypoint.kind, NodeKind::Runway);
+    assert_eq!(hold.waypoint.behavior, NodeBehavior::HoldShort);
+    assert_eq!(hold.waypoint.pos, pos);
+  }
+
+  // --- Predicate-level tests ---
+
+  #[test]
+  fn signed_side_snap_band_and_signs() {
+    let r = test_runway();
+    // Off-line points keep their side.
+    assert_eq!(signed_side(IVec2::new(500, 12), &r), 1);
+    assert_eq!(signed_side(IVec2::new(500, -12), &r), -1);
+    // Inside the snap band: on-line.
+    assert_eq!(signed_side(IVec2::new(500, 1), &r), 0);
+    assert_eq!(signed_side(IVec2::new(500, -1), &r), 0);
+    assert_eq!(signed_side(IVec2::new(500, 2), &r), 0);
+    // Just outside the band: side determined.
+    assert_eq!(signed_side(IVec2::new(500, 3), &r), 1);
+    assert_eq!(signed_side(IVec2::new(500, -3), &r), -1);
+    // Degenerate runway: on-line by definition.
+    let degenerate = mk_runway("Z", IVec2::new(10, 10), IVec2::new(10, 10));
+    assert_eq!(signed_side(IVec2::new(50, 50), &degenerate), 0);
+  }
+
+  #[test]
+  fn signed_side_i64_scale() {
+    // Diagonal runway at map-scale coordinates: cross products reach
+    // ~2e10, which overflows i32. Widening must happen before multiply.
+    let r = mk_runway(
+      "D",
+      IVec2::new(-100_000, -100_000),
+      IVec2::new(100_000, 100_000),
+    );
+    assert_eq!(signed_side(IVec2::new(0, 12), &r), 1);
+    assert_eq!(signed_side(IVec2::new(0, -12), &r), -1);
+    assert_eq!(signed_side(IVec2::new(0, 1), &r), 0);
+  }
+
+  #[test]
+  fn on_runway_tolerance_and_finite_extent() {
+    let r = test_runway();
+    // Vertex tolerance: 36 in passes, 37 in fails.
+    assert!(on_runway(IVec2::new(500, 36), &r, CROSSING_EPS_INCHES));
+    assert!(!on_runway(IVec2::new(500, 37), &r, CROSSING_EPS_INCHES));
+    // Finite extent: past either end is off the runway.
+    assert!(!on_runway(IVec2::new(2001, 0), &r, CROSSING_EPS_INCHES));
+    assert!(!on_runway(IVec2::new(-1, 0), &r, CROSSING_EPS_INCHES));
+    // Endpoints themselves are on.
+    assert!(on_runway(IVec2::ZERO, &r, CROSSING_EPS_INCHES));
+    assert!(on_runway(IVec2::new(2000, 0), &r, CROSSING_EPS_INCHES));
+  }
+
+  #[test]
+  fn within_epsilon_boundaries() {
+    assert!(within_epsilon(
+      IVec2::new(0, 0),
+      IVec2::new(36, 0),
+      CROSSING_EPS_INCHES
+    ));
+    assert!(!within_epsilon(
+      IVec2::new(0, 0),
+      IVec2::new(37, 0),
+      CROSSING_EPS_INCHES
+    ));
+    // Diagonal at the boundary: 25-25-sqrt(1250) ~ 35.4 in <= 36.
+    assert!(within_epsilon(
+      IVec2::ZERO,
+      IVec2::new(25, 25),
+      CROSSING_EPS_INCHES
+    ));
+    // Just outside: 26-26 ~ 36.8 in.
+    assert!(!within_epsilon(
+      IVec2::ZERO,
+      IVec2::new(26, 26),
+      CROSSING_EPS_INCHES
+    ));
+  }
+
+  #[test]
+  fn vertex_verdict_table() {
+    // Zigzag: endpoints one side, vertex the other.
+    assert_eq!(vertex_side_verdict(-1, 1, Some(-1)), SideVerdict::Hold);
+    // Touch: endpoints one side, vertex on-line.
+    assert_eq!(vertex_side_verdict(-1, 0, Some(-1)), SideVerdict::Skip);
+    // Touch: endpoints one side, vertex the same side.
+    assert_eq!(vertex_side_verdict(-1, -1, Some(-1)), SideVerdict::Skip);
+    // Pass-through: endpoints on opposite sides.
+    assert_eq!(vertex_side_verdict(-1, 1, Some(1)), SideVerdict::Hold);
+    assert_eq!(vertex_side_verdict(-1, -1, Some(1)), SideVerdict::Hold);
+    // Collinear passage.
+    assert_eq!(vertex_side_verdict(0, 0, Some(0)), SideVerdict::Skip);
+    // Exactly one endpoint on-line: conservative hold (snapped-zero combos
+    // tested separately per the documented policy).
+    assert_eq!(vertex_side_verdict(-1, 1, Some(0)), SideVerdict::Hold);
+    assert_eq!(vertex_side_verdict(-1, 0, Some(0)), SideVerdict::Hold);
+    assert_eq!(vertex_side_verdict(0, 0, Some(-1)), SideVerdict::Hold);
+    // Final vertex: conservative when the previous vertex is off-line.
+    assert_eq!(vertex_side_verdict(-1, 1, None), SideVerdict::Hold);
+    assert_eq!(vertex_side_verdict(1, 0, None), SideVerdict::Hold);
+    // Final vertex, collinear arrival: no hold.
+    assert_eq!(vertex_side_verdict(0, 0, None), SideVerdict::Skip);
+  }
+
+  #[test]
+  fn group_reciprocal_runways_prefers_active_name() {
+    let a = IVec2::new(-1000, 500);
+    let b = IVec2::new(3000, 500);
+    // Reciprocal pair, forward active: display prefers the active name.
+    let grouped = group_physical_runways(&[
+      ("28L".to_string(), a, b, true),
+      ("10R".to_string(), b, a, false),
+    ]);
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0].display, "28L");
+    assert!(grouped[0].contains_name("28L"));
+    assert!(grouped[0].contains_name("10R"));
+    // Reciprocal order reversed: same grouping, same preference.
+    let grouped = group_physical_runways(&[
+      ("10R".to_string(), b, a, false),
+      ("28L".to_string(), a, b, true),
+    ]);
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0].display, "28L");
+    // Both inactive: lexicographic tie-break.
+    let grouped = group_physical_runways(&[
+      ("28L".to_string(), a, b, false),
+      ("10R".to_string(), b, a, false),
+    ]);
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0].display, "10R");
+    // Distinct centerlines stay distinct.
+    let grouped = group_physical_runways(&[
+      ("28L".to_string(), a, b, true),
+      (
+        "19R".to_string(),
+        IVec2::new(0, -1000),
+        IVec2::new(0, 1000),
+        true,
+      ),
+    ]);
+    assert_eq!(grouped.len(), 2);
+  }
+
+  // --- End-to-end crossing counts ---
+
+  #[test]
+  fn shallow_angle_interior_crossing_yields_one_hold() {
+    // The duplicate-hold regression: an interior crossing ~170 in from the
+    // vertex must be counted once (per-segment), not again by the vertex
+    // pass (no deferral evidence at the vertex).
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(0, -100);
+    let waypoints = [
+      gen_wp("V", IVec2::new(1000, 20)),
+      gen_wp("Q", IVec2::new(2000, 100)),
+    ];
+    let provenance = gen_provenance(2);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+    // Intersection of (0,-100)->(1000,20) with y=0 at x ~ 833.3.
+    assert_eq!(hold_positions(&holds), vec![IVec2::new(833, 0)]);
+  }
+
+  #[test]
+  fn zigzag_with_interior_return_crossing_yields_two_holds() {
+    // Two genuine crossings near one vertex: the zigzag hold at the vertex
+    // plus the interior return crossing - distinct loci, never merged.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(0, -100);
+    let waypoints = [
+      gen_wp("V", IVec2::new(100, 12)),
+      gen_wp("Q", IVec2::new(1000, -100)),
+    ];
+    let provenance = gen_provenance(2);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 2);
+    // Vertex hold (zigzag) before V, interior hold before Q.
+    assert_eq!(holds[0].before, 0);
+    assert_eq!(holds[1].before, 1);
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(89, 0), IVec2::new(196, 0)]
+    );
+  }
+
+  #[test]
+  fn repeated_visits_at_identical_coordinates_yield_two_holds() {
+    // Two unauthorized visits to the same spot via distinct vertices:
+    // distinct loci, so two holds. Geometry chosen so every intersection
+    // lands on an exact or unambiguous integer coordinate.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(0, -100);
+    let waypoints = [
+      gen_wp("A", IVec2::new(100, 20)),
+      gen_wp("B", IVec2::new(220, -100)),
+      gen_wp("C", IVec2::new(100, 20)),
+      gen_wp("D", IVec2::new(0, -100)),
+    ];
+    let provenance = gen_provenance(4);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 2);
+    assert_eq!(holds[0].before, 0);
+    assert_eq!(holds[1].before, 2);
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(83, 0), IVec2::new(120, 0)]
+    );
+  }
+
+  #[test]
+  fn touch_configuration_yields_zero_holds() {
+    // Route touches the runway at the vertex and stays on one side.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(0, -100);
+    let waypoints = [
+      gen_wp("V", IVec2::new(100, 0)),
+      gen_wp("Q", IVec2::new(200, -10)),
+    ];
+    let provenance = gen_provenance(2);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+  }
+
+  #[test]
+  fn commanded_destination_suppresses_its_own_crossing() {
+    // `tx 28L`: the commanded HoldShort destination governs its crossing.
+    let mut r = test_runway();
+    r.names = vec!["28L".to_string(), "10R".to_string()];
+    r.display = "28L".to_string();
+    let physical = [r];
+    let start = IVec2::new(0, -200);
+    let waypoints = [
+      gen_wp("A", IVec2::new(500, -200)),
+      cmd_wp("28L", IVec2::new(1000, 0), NodeBehavior::HoldShort),
+    ];
+    let mut provenance = gen_provenance(2);
+    provenance[1] =
+      Some(cmd_node("28L", NodeKind::Runway, NodeBehavior::HoldShort));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+
+    // `cross 28L`: GoTo authorization suppresses identically.
+    provenance[1] = Some(cmd_node("28L", NodeKind::Runway, NodeBehavior::GoTo));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+  }
+
+  #[test]
+  fn reciprocal_commanded_name_authorizes_same_centerline() {
+    // Commanded "10R" (the reciprocal of the display name "28L") governs
+    // the same physical centerline: no synthetic hold.
+    let mut r = test_runway();
+    r.names = vec!["28L".to_string(), "10R".to_string()];
+    r.display = "28L".to_string();
+    let physical = [r];
+    let start = IVec2::new(0, -200);
+    let waypoints = [
+      gen_wp("A", IVec2::new(500, -200)),
+      cmd_wp("10R", IVec2::new(1000, 0), NodeBehavior::HoldShort),
+    ];
+    let mut provenance = gen_provenance(2);
+    provenance[1] =
+      Some(cmd_node("10R", NodeKind::Runway, NodeBehavior::HoldShort));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+  }
+
+  #[test]
+  fn suppression_is_per_occurrence_not_global() {
+    // Destination 28L is authorized, but the route also crosses a second
+    // physical runway in the middle of a segment: that crossing still
+    // holds (no blanket runway-name exemptions).
+    let mut r1 = test_runway();
+    r1.names = vec!["28L".to_string(), "10R".to_string()];
+    r1.display = "28L".to_string();
+    let r2 = mk_runway("C", IVec2::new(600, -600), IVec2::new(600, 200));
+    let physical = [r1, r2];
+    let start = IVec2::new(0, -100);
+    let waypoints = [
+      gen_wp("A", IVec2::new(300, -100)),
+      cmd_wp("28L", IVec2::new(1000, 0), NodeBehavior::HoldShort),
+    ];
+    let mut provenance = gen_provenance(2);
+    provenance[1] =
+      Some(cmd_node("28L", NodeKind::Runway, NodeBehavior::HoldShort));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 1);
+    // Intersection of (300,-100)->(1000,0) with x=600 at y ~ -57.1.
+    assert_hold(&holds[0], "C", IVec2::new(600, -57));
+  }
+
+  #[test]
+  fn commanded_reciprocal_suppresses_only_its_own_crossing() {
+    // Strongest per-occurrence reading: an unauthorized interior crossing
+    // of the runway holds even though a later commanded occurrence of the
+    // same physical runway (via the reciprocal name "10R") governs its own
+    // vertex crossing. A name-based global exemption would wrongly drop
+    // the first hold.
+    let mut r = test_runway();
+    r.names = vec!["28L".to_string(), "10R".to_string()];
+    r.display = "28L".to_string();
+    let physical = [r];
+    let start = IVec2::new(0, -300);
+    let waypoints = [
+      gen_wp("A", IVec2::new(600, 300)),
+      cmd_wp("10R", IVec2::new(1500, 0), NodeBehavior::HoldShort),
+    ];
+    let mut provenance = gen_provenance(2);
+    provenance[1] =
+      Some(cmd_node("10R", NodeKind::Runway, NodeBehavior::HoldShort));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    // The unauthorized interior crossing (300, 0) still holds; the
+    // commanded reciprocal occurrence at (1500, 0) governs itself.
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+    assert_hold(&holds[0], "28L", IVec2::new(300, 0));
+  }
+
+  #[test]
+  fn start_on_centerline_oblique_departure_holds() {
+    // Interim conservative behavior: classification is geometric, so a
+    // route starting on the centerline and departing at an angle takes a
+    // Start-locus hold at the start point. A landing aircraft vacating
+    // via an oblique exit sees this hold until released with continue
+    // taxi; the dependent follow-up replaces centerline-proximity
+    // inference with touchdown/mode provenance.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(500, 0);
+    let waypoints = [gen_wp("A", IVec2::new(1000, -100))];
+    let provenance = gen_provenance(1);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+    assert_eq!(holds[0].waypoint.name, "T");
+    assert_eq!(hold_positions(&holds), vec![IVec2::new(500, 0)]);
+  }
+
+  #[test]
+  fn start_crossing_immediately_ahead_holds() {
+    // Start not on the centerline (perpendicular 35 in), genuine
+    // crossing immediately ahead - hold.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(500, 35);
+    let waypoints = [gen_wp("A", IVec2::new(505, -5))];
+    let provenance = gen_provenance(1);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+    assert_eq!(holds[0].waypoint.name, "T");
+  }
+
+  #[test]
+  fn collinear_travel_along_centerline_yields_zero_holds() {
+    // Declared limitation: collinear travel produces no intersections.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(100, 0);
+    let waypoints = [
+      gen_wp("A", IVec2::new(500, 0)),
+      gen_wp("B", IVec2::new(1000, 0)),
+    ];
+    let provenance = gen_provenance(2);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+  }
+
+  #[test]
+  fn commanded_taxiway_at_crossing_does_not_authorize() {
+    // A commanded taxiway GoTo at a genuine crossing never authorizes it.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(0, -100);
+    let waypoints = [
+      gen_wp("V", IVec2::new(100, 12)),
+      gen_wp("Q", IVec2::new(200, -100)),
+    ];
+    let mut provenance = gen_provenance(2);
+    provenance[0] =
+      Some(cmd_node("V", NodeKind::Taxiway(None), NodeBehavior::GoTo));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+  }
+
+  #[test]
+  fn final_vertex_conservative_hold_when_prev_off_line() {
+    // Route ends at a vertex on the runway, previous vertex off.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(0, -100);
+    let waypoints = [gen_wp("END", IVec2::new(2000, 0))];
+    let provenance = gen_provenance(1);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+    // Intersection of (0,-100)->(2000,0) with y=0 at x = 2000 (endpoint).
+    assert_eq!(hold_positions(&holds), vec![IVec2::new(2000, 0)]);
+  }
+
+  #[test]
+  fn final_vertex_collinear_arrival_yields_zero_holds() {
+    // Collinear variant: arrival along the centerline has no
+    // intersection evidence - silent.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(100, 0);
+    let waypoints = [gen_wp("END", IVec2::new(1000, 0))];
+    let provenance = gen_provenance(1);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+  }
+
+  #[test]
+  fn degenerate_segments_produce_no_holds() {
+    // Zero-length segments: the intersection helper returns None.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(500, 0);
+    let waypoints = [
+      gen_wp("A", IVec2::new(500, 0)),
+      gen_wp("B", IVec2::new(500, 0)),
+    ];
+    let provenance = gen_provenance(2);
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+  }
+
+  // --- Multi-runway emission regression ---
+
+  #[test]
+  fn two_interior_crossings_on_one_segment_yield_two_holds() {
+    // One segment crosses two distinct physical runways: both holds must be
+    // emitted, in travel order - not just the first candidate per locus.
+    let mk_pair = |swap: bool| {
+      let ra = mk_runway("28L", IVec2::new(-1000, 0), IVec2::new(10000, 0));
+      let rb = mk_runway("28R", IVec2::new(-1000, 100), IVec2::new(10000, 100));
+      if swap { [rb, ra] } else { [ra, rb] }
+    };
+    let start = IVec2::new(0, -200);
+    let waypoints = [gen_wp("V", IVec2::new(1000, 200))];
+    let provenance = gen_provenance(1);
+
+    // Crossings at (500, 0) and (750, 100), both strictly interior.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(false));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(500, 0), IVec2::new(750, 100)]
+    );
+    assert!(holds.iter().all(|h| h.before == 0));
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "28R");
+
+    // Reversed runway input order: emission stays in travel order.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(true));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(500, 0), IVec2::new(750, 100)]
+    );
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "28R");
+  }
+
+  #[test]
+  fn two_vertex_crossings_yield_two_holds() {
+    // Two runways whose centerlines both pass within EPS of one vertex:
+    // the vertex pass must emit a hold for each, not just the first.
+    let mk_pair = |swap: bool| {
+      let ra = mk_runway("28L", IVec2::new(-1000, 0), IVec2::new(10000, 0));
+      let rb = mk_runway("28R", IVec2::new(-1000, 25), IVec2::new(10000, 25));
+      if swap { [rb, ra] } else { [ra, rb] }
+    };
+    let start = IVec2::new(900, -40);
+    let waypoints = [
+      gen_wp("V", IVec2::new(1000, 12)),
+      gen_wp("Q", IVec2::new(1100, 60)),
+    ];
+    let provenance = gen_provenance(2);
+
+    // Deferrals at V: (976, 0) for 28L (pass-through verdict) and (1027,
+    // 25) for 28R (pass-through verdict) -> two holds before V.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(false));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(976, 0), IVec2::new(1027, 25)]
+    );
+    assert!(holds.iter().all(|h| h.before == 0));
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "28R");
+
+    // Reversed runway input order: emission stays in travel order.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(true));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(976, 0), IVec2::new(1027, 25)]
+    );
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "28R");
+  }
+
+  #[test]
+  fn final_vertex_two_incoming_crossings_emit_in_travel_order() {
+    // A vertical segment into a final
+    // vertex crosses two horizontal runways on its INCOMING side. Travel
+    // along that segment is toward the vertex, so the farther crossing
+    // (y=0) is traversed first and must be emitted before the nearer one
+    // (y=10) - a plain distance-from-vertex sort would reverse them.
+    let mk_pair = |swap: bool| {
+      let ra = mk_runway("28L", IVec2::new(-1000, 0), IVec2::new(10000, 0));
+      let rb = mk_runway("28R", IVec2::new(-1000, 10), IVec2::new(10000, 10));
+      if swap { [rb, ra] } else { [ra, rb] }
+    };
+    let start = IVec2::new(500, -100);
+    let waypoints = [gen_wp("END", IVec2::new(500, 20))];
+    let provenance = gen_provenance(1);
+
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(false));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(500, 0), IVec2::new(500, 10)]
+    );
+    assert!(holds.iter().all(|h| h.before == 0));
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "28R");
+
+    // Reversed runway input order: emission stays in travel order.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(true));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(500, 0), IVec2::new(500, 10)]
+    );
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "28R");
+  }
+
+  #[test]
+  fn vertex_incoming_crossing_precedes_closer_outgoing_crossing() {
+    // Incoming/outgoing direction outranks distance: the incoming crossing
+    // (483, 0) at ~26 in from the vertex must be emitted before the
+    // outgoing crossing (520, 33) at ~24 in - a distance sort would
+    // reverse them.
+    let mk_pair = |swap: bool| {
+      let ra = mk_runway("28L", IVec2::new(-1000, 0), IVec2::new(10000, 0));
+      let rb = mk_runway("19R", IVec2::new(520, -4000), IVec2::new(520, 4000));
+      if swap { [rb, ra] } else { [ra, rb] }
+    };
+    let start = IVec2::new(400, -100);
+    let waypoints = [
+      gen_wp("V", IVec2::new(500, 20)),
+      gen_wp("Q", IVec2::new(530, 40)),
+    ];
+    let provenance = gen_provenance(2);
+
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(false));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(483, 0), IVec2::new(520, 33)]
+    );
+    assert!(holds.iter().all(|h| h.before == 0));
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "19R");
+
+    // Reversed runway input order: emission stays in travel order.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(true));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(483, 0), IVec2::new(520, 33)]
+    );
+    assert_eq!(holds[0].waypoint.name, "28L");
+    assert_eq!(holds[1].waypoint.name, "19R");
+  }
+
+  #[test]
+  fn two_start_crossings_yield_two_holds() {
+    // The route start sits off both centerlines; the first segment crosses
+    // two runways within EPS of the start: both holds are emitted, in
+    // travel order (nearest first).
+    let mk_pair = |swap: bool| {
+      let ra = mk_runway("28L", IVec2::new(-1000, 0), IVec2::new(10000, 0));
+      let rb = mk_runway("19R", IVec2::new(520, -4000), IVec2::new(520, 4000));
+      if swap { [rb, ra] } else { [ra, rb] }
+    };
+    let start = IVec2::new(500, -18);
+    let waypoints = [gen_wp("V", IVec2::new(600, 44))];
+    let provenance = gen_provenance(1);
+
+    // 19R crossing (520, -5) at ~23 in, 28L crossing (529, 0) at ~34 in.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(false));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(520, -5), IVec2::new(529, 0)]
+    );
+    assert!(holds.iter().all(|h| h.before == 0));
+    assert_eq!(holds[0].waypoint.name, "19R");
+    assert_eq!(holds[1].waypoint.name, "28L");
+
+    // Reversed runway input order: emission stays in travel order.
+    let holds = crossing_holds(start, &waypoints, &provenance, &mk_pair(true));
+    assert_eq!(
+      hold_positions(&holds),
+      vec![IVec2::new(520, -5), IVec2::new(529, 0)]
+    );
+    assert_eq!(holds[0].waypoint.name, "19R");
+    assert_eq!(holds[1].waypoint.name, "28L");
+  }
+
+  #[test]
+  fn overlap_commanded_destination_no_synthetic_hold() {
+    // Short segment: the intersection lies within EPS of both endpoints -
+    // one physical crossing. A commanded waypoint at the destination
+    // governs it, so no synthetic hold is generated.
+    let r = test_runway();
+    let physical = [r];
+    let start = IVec2::new(500, 35);
+
+    // A commanded `cross` (GoTo) authorization governs the crossing.
+    let waypoints = [cmd_wp("T", IVec2::new(500, 0), NodeBehavior::GoTo)];
+    let mut provenance = gen_provenance(1);
+    provenance[0] = Some(cmd_node("T", NodeKind::Runway, NodeBehavior::GoTo));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+
+    // A commanded HoldShort governs the stop itself - a synthetic hold
+    // would be redundant.
+    let waypoints = [cmd_wp("T", IVec2::new(500, 0), NodeBehavior::HoldShort)];
+    let mut provenance = gen_provenance(1);
+    provenance[0] =
+      Some(cmd_node("T", NodeKind::Runway, NodeBehavior::HoldShort));
+    let holds = crossing_holds(start, &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 0);
+  }
+
+  #[test]
+  fn start_near_one_centerline_crossing_another_keeps_hold() {
+    // The start (1500, 2) is 2in from T's centerline but 900in from
+    // R2's: the route's interior crossing of R2 keeps its hold; T
+    // yields none (the segment never approaches it). A start near one
+    // runway's centerline crossing another still holds.
+    let t = test_runway();
+    let r2 = mk_runway("R2", IVec2::new(600, -600), IVec2::new(600, 200));
+    let physical = [t, r2];
+    let provenance = gen_provenance(1);
+    let waypoints = [gen_wp("A", IVec2::new(100, 300))];
+    let holds =
+      crossing_holds(IVec2::new(1500, 2), &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+    assert_eq!(holds[0].waypoint.name, "R2");
+    assert_eq!(hold_positions(&holds), vec![IVec2::new(600, 193)]);
+  }
+
+  #[test]
+  fn same_runway_competing_evidence_earliest_wins() {
+    // Departure wobble: start 6in above the centerline, dip below it at
+    // waypoint A (perp 3), then re-cross upward toward B. Both the
+    // departure crossing (x ~ 153, near-end incoming evidence at A) and
+    // the re-crossing (x = 189, outgoing evidence) feed the same
+    // runway's first-wins deferred slot at A: the earliest competing
+    // evidence wins.
+    let r = test_runway();
+    let physical = [r];
+    let provenance = gen_provenance(2);
+    let waypoints = [
+      gen_wp("A", IVec2::new(180, -3)),
+      gen_wp("B", IVec2::new(240, 17)),
+    ];
+    let holds =
+      crossing_holds(IVec2::new(100, 6), &waypoints, &provenance, &physical);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].before, 0);
+    assert_eq!(holds[0].waypoint.name, "T");
+    // The winning hold is the DEPARTURE crossing (x ~ 153): its incoming
+    // evidence fills the deferred slot before the outgoing re-crossing
+    // evidence (x = 189) arrives.
+    assert_eq!(hold_positions(&holds), vec![IVec2::new(153, 0)]);
+  }
+
+  // --- expand_taxi_waypoints integration ---
+
+  // Synthetic graph with exactly one route between its nodes:
+  //   28L: horizontal runway (0, 0) -> (10000, 0), active
+  //   19R: vertical runway (4000, -4000) -> (4000, 4000), active
+  //   B:   vertical taxiway (6000, -3000) -> (6000, 1000)
+  // Edges: B x 28L at (6000, 0); 28L x 19R at (4000, 0). B and 19R are
+  // parallel, so B -> 28L -> 19R is the only path (cost-quirk-proof).
+  fn synthetic_pathfinder() -> Pathfinder {
+    Pathfinder::from_objects(vec![
+      LineObject {
+        name: "28L".to_string(),
+        kind: NodeKind::Runway,
+        line: (IVec2::new(0, 0), IVec2::new(10000, 0)),
+      },
+      LineObject {
+        name: "19R".to_string(),
+        kind: NodeKind::Runway,
+        line: (IVec2::new(4000, -4000), IVec2::new(4000, 4000)),
+      },
+      LineObject {
+        name: "B".to_string(),
+        kind: NodeKind::Taxiway(None),
+        line: (IVec2::new(6000, -3000), IVec2::new(6000, 1000)),
+      },
+    ])
+  }
+
+  fn synthetic_physical() -> Vec<PhysicalRunway> {
+    group_physical_runways(&[
+      (
+        "28L".to_string(),
+        IVec2::new(0, 0),
+        IVec2::new(10000, 0),
+        true,
+      ),
+      (
+        "19R".to_string(),
+        IVec2::new(4000, -4000),
+        IVec2::new(4000, 4000),
+        true,
+      ),
+    ])
+  }
+
+  #[test]
+  fn expand_inserts_hold_at_unauthorized_astar_crossing() {
+    // Taxi B -> 19R (HoldShort): the only route crosses runway 28L at the
+    // B node (6000, 0) with no commanded occurrence governing it - one
+    // synthetic hold inserted before the generated 28L waypoint. The
+    // crossing at the commanded 19R destination is suppressed.
+    let pf = synthetic_pathfinder();
+    let physical = synthetic_physical();
+    let start = IVec2::new(6000, -2000);
+    let waypoint_strings = [
+      cmd_node("B", NodeKind::Taxiway(None), NodeBehavior::GoTo),
+      cmd_node("19R", NodeKind::Runway, NodeBehavior::HoldShort),
+    ];
+    let wps = expand_taxi_waypoints(&pf, start, &waypoint_strings, &physical)
+      .expect("path exists");
+    // Visit order after expansion (handler reverses afterwards):
+    // [hold 28L, wp 28L (GoTo), wp 19R (HoldShort)].
+    assert_eq!(wps.len(), 3);
+    assert_eq!(wps[0].name, "28L");
+    assert_eq!(wps[0].kind, NodeKind::Runway);
+    assert_eq!(wps[0].behavior, NodeBehavior::HoldShort);
+    assert_eq!(wps[0].pos, IVec2::new(6000, 0));
+    assert_eq!(wps[1].name, "28L");
+    assert_eq!(wps[1].behavior, NodeBehavior::GoTo);
+    assert_eq!(wps[1].pos, IVec2::new(6000, 0));
+    assert_eq!(wps[2].name, "19R");
+    assert_eq!(wps[2].behavior, NodeBehavior::HoldShort);
+    assert_eq!(wps[2].pos, IVec2::new(4000, 0));
+  }
+
+  #[test]
+  fn expand_suppresses_hold_at_commanded_destination_crossing() {
+    // Control: taxi B -> 28L (HoldShort). The only crossing is at the
+    // commanded destination occurrence - zero synthetic holds.
+    let pf = synthetic_pathfinder();
+    let physical = synthetic_physical();
+    let start = IVec2::new(6000, -2000);
+    let waypoint_strings = [
+      cmd_node("B", NodeKind::Taxiway(None), NodeBehavior::GoTo),
+      cmd_node("28L", NodeKind::Runway, NodeBehavior::HoldShort),
+    ];
+    let wps = expand_taxi_waypoints(&pf, start, &waypoint_strings, &physical)
+      .expect("path exists");
+    assert_eq!(wps.len(), 1);
+    assert_eq!(wps[0].name, "28L");
+    assert_eq!(wps[0].behavior, NodeBehavior::HoldShort);
+    assert_eq!(wps[0].pos, IVec2::new(6000, 0));
+  }
+
+  #[test]
+  fn expand_reports_unroutable_pair() {
+    // Disconnected node: the handler's Invalid reply pair is preserved.
+    let pf = synthetic_pathfinder();
+    let physical = synthetic_physical();
+    let start = IVec2::new(6000, -2000);
+    let waypoint_strings = [
+      cmd_node("B", NodeKind::Taxiway(None), NodeBehavior::GoTo),
+      cmd_node("NOWHERE", NodeKind::Taxiway(None), NodeBehavior::GoTo),
+    ];
+    let err = expand_taxi_waypoints(&pf, start, &waypoint_strings, &physical)
+      .expect_err("no path to NOWHERE");
+    assert_eq!(err.0.name, "B");
+    assert_eq!(err.1.name, "NOWHERE");
+  }
+
+  #[test]
+  fn expand_preserves_route_and_leading_drop() {
+    // Route preservation + leading drop: starting exactly at the first
+    // waypoint (the 28L node), that hop is dropped and provenance stays
+    // parallel; the commanded 19R destination governs its crossing.
+    let pf = synthetic_pathfinder();
+    let physical = synthetic_physical();
+    let start = IVec2::new(6000, 0); // exactly at the B x 28L node
+    let waypoint_strings = [
+      cmd_node("B", NodeKind::Taxiway(None), NodeBehavior::GoTo),
+      cmd_node("19R", NodeKind::Runway, NodeBehavior::HoldShort),
+    ];
+    let wps = expand_taxi_waypoints(&pf, start, &waypoint_strings, &physical)
+      .expect("path exists");
+    // Leading waypoint (at start) dropped; only the destination remains.
+    assert_eq!(wps.len(), 1);
+    assert_eq!(wps[0].name, "19R");
+    assert_eq!(wps[0].behavior, NodeBehavior::HoldShort);
+    assert_eq!(wps[0].pos, IVec2::new(4000, 0));
+  }
 }
